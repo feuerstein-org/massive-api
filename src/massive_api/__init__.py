@@ -1,25 +1,25 @@
-"""Package allows for querying the Massive API using an async interface."""
+"""Package allows for querying the Massive API using an async or sync interface."""
 
-from massive_api.api.dividends import Dividend, DividendsApi
-from massive_api.api.reference import (
-    ReferenceApi,
+from massive_api._async.api.dividends import DividendsApi
+from massive_api._async.api.reference import ReferenceApi
+from massive_api._async.api.splits import SplitsApi
+from massive_api._async.base import BaseMassiveApi
+from massive_api._async.client import MassiveApi
+from massive_api._async.config import MassiveApiConfig
+from massive_api._sync.api.dividends import DividendsApi as SyncDividendsApi
+from massive_api._sync.api.reference import ReferenceApi as SyncReferenceApi
+from massive_api._sync.api.splits import SplitsApi as SyncSplitsApi
+from massive_api._sync.base import BaseMassiveApi as SyncBaseMassiveApi
+from massive_api._sync.client import MassiveApi as SyncMassiveApi
+from massive_api._sync.config import MassiveApiConfig as SyncMassiveApiConfig
+from massive_api.models import (
+    Dividend,
+    Split,
     Ticker,
     TickerChange,
     TickerEvent,
     TickerEvents,
     TickerOverview,
-)
-from massive_api.api.splits import Split, SplitsApi
-from massive_api.base import BaseMassiveApi, MassiveApiConfig
-from massive_api.client import MassiveApi
-from massive_api.exceptions import (
-    AuthenticationError,
-    MassiveApiError,
-    MassiveApiHTTPError,
-    MaxRetriesExceededError,
-    NotFoundError,
-    ServerError,
-    TransportError,
 )
 from massive_api.params import (
     AdjustmentType,
@@ -33,11 +33,9 @@ from massive_api.params import (
     TickerEventType,
     TickerSortField,
 )
-from massive_api.utils import build_query_params, gather_bounded
 
 __all__ = (
     "AdjustmentType",
-    "AuthenticationError",
     "BaseMassiveApi",
     "DistributionType",
     "Dividend",
@@ -48,16 +46,17 @@ __all__ = (
     "Market",
     "MassiveApi",
     "MassiveApiConfig",
-    "MassiveApiError",
-    "MassiveApiHTTPError",
-    "MaxRetriesExceededError",
-    "NotFoundError",
     "Order",
     "ReferenceApi",
-    "ServerError",
     "Split",
     "SplitSortField",
     "SplitsApi",
+    "SyncBaseMassiveApi",
+    "SyncDividendsApi",
+    "SyncMassiveApi",
+    "SyncMassiveApiConfig",
+    "SyncReferenceApi",
+    "SyncSplitsApi",
     "Ticker",
     "TickerChange",
     "TickerEvent",
@@ -65,7 +64,4 @@ __all__ = (
     "TickerEvents",
     "TickerOverview",
     "TickerSortField",
-    "TransportError",
-    "build_query_params",
-    "gather_bounded",
 )

@@ -9,6 +9,14 @@ run = [
     "uv run pre-commit install"
 ]
 
+[tasks.build-sync]
+description = "Generate the sync client in _sync/ from _async/ via unasync"
+run = "uv run python build_sync.py"
+
+[tasks.check-sync]
+description = "Fail if _sync/ is stale relative to _async/"
+run = "uv run python build_sync.py --check"
+
 [tasks.pre-commit]
 description = "Run pre-commit hooks on all files"
 depends = ["lint-fix"]
@@ -23,6 +31,7 @@ run = [
 
 [tasks.lint-fix]
 description = "Fix all auto-fixable linting issues"
+depends = ["build-sync"]
 run = [
     "uv run ruff check --fix .",
     "uv run ruff format .",

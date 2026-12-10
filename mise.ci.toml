@@ -16,6 +16,10 @@ run = [
     "uv run ruff format . --check --diff",
 ]
 
+[tasks.check-sync-ci]
+description = "Check the generated sync client (CI only)"
+run = "uv run python build_sync.py --check"
+
 [tasks.pre-commit-ci]
 description = "Run pre-commit hooks (CI only)"
 run = "uv run pre-commit run --all-files"

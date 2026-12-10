@@ -20,6 +20,8 @@ jobs:
         run: mise run install-ci
       - name: Lint
         run: mise run lint-ci
+      - name: Check the generated sync tree is not out of date
+        run: mise run check-sync-ci
       - name: Pre-commit
         run: mise run pre-commit-ci
 
