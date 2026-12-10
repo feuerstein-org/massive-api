@@ -2,8 +2,11 @@
 
 import asyncio
 import logging
+from datetime import date
 
-from massive_api import MassiveApi, MassiveApiConfig, gather_bounded
+from spitzeisen import gather_bounded
+
+from massive_api import MassiveApi, MassiveApiConfig
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -38,7 +41,7 @@ async def main() -> None:
 
         dividends = await api.dividends_api.get_dividends(
             ticker="AAPL",
-            ex_dividend_date_gte="2024-01-01",
+            ex_dividend_date_gte=date(2024, 1, 1),
             sort="ex_dividend_date",
             order="desc",
         )
@@ -50,8 +53,8 @@ async def main() -> None:
         max_retries=5,
         # Drop invalid rows instead of raising (per-call override also available).
         on_validation_error="skip",
-        # Optional: pass a redis.asyncio connection for distributed rate limiting.
-        # redis_connection=redis_conn,
+        # Optional: pass a limiter using a redis.asyncio connection for distributed rate limiting.
+        # limiter=single_bucket("massive", 100, 1, connection=redis_conn),
     )
     async with MassiveApi(config=config) as api:
         symbols = ["AAPL", "MSFT", "NVDA", "TSLA", "AMZN"]

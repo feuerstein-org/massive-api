@@ -37,4 +37,5 @@ repos:
     hooks:
       - id: pyupgrade
         types: [ python ]
+        exclude: ^src/massive_api/_sync/
         args: [ "--py314-plus"]

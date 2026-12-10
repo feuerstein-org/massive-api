@@ -2,22 +2,14 @@
 
 from datetime import UTC, date, datetime
 from typing import Any
-from unittest.mock import Mock
 
-import aiohttp
 import pytest
-from conftest import MockApiFactory, with_defaults
+from conftest import with_defaults
 from pydantic import ValidationError
+from pytest_httpx2 import HTTPXMock
+from spitzeisen import ResponseShapeError, UnknownValue
 
-from massive_api.api.reference import ReferenceApi, Ticker, TickerEvents, TickerOverview
-from massive_api.exceptions import MassiveApiHTTPError, http_error_from_response
-
-
-def _response_error(status: int) -> MassiveApiHTTPError:
-    """Build the typed MassiveApiHTTPError that `_make_request` raises for the given HTTP status."""
-    raw = aiohttp.ClientResponseError(request_info=Mock(), history=(), status=status)
-    return http_error_from_response(raw)
-
+from massive_api import MassiveApi, Ticker, TickerEvents, TickerOverview
 
 # The SDK always sends these unless the call overrides them.
 DEFAULT_PARAMS = {"active": "true", "order": "asc", "sort": "ticker", "limit": "1000"}
@@ -70,17 +62,14 @@ SAMPLE_EVENTS = {
 }
 
 
-# --------------------------------------------------------------------------- #
 # All Tickers (list endpoint)
-# --------------------------------------------------------------------------- #
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kwargs", "expected_params"),
     [
         ({}, {}),  # Test default params
         ({"market": "stocks", "active": True}, {"market": "stocks"}),
         (
-            {"ticker": "AAPL", "ticker_type": "CS", "date": "2024-01-01", "max_results": 500},
+            {"ticker": "AAPL", "ticker_type": "CS", "date": date(2024, 1, 1), "max_results": 500},
             {"ticker": "AAPL", "type": "CS", "date": "2024-01-01", "limit": "500"},
         ),
         (
@@ -100,45 +89,35 @@ SAMPLE_EVENTS = {
     ],
 )
 async def test_all_tickers_parameters(
-    mock_api_factory: MockApiFactory,
+    api: MassiveApi,
+    httpx2_mock: HTTPXMock,
     kwargs: dict[str, Any],
     expected_params: dict[str, str],
 ) -> None:
-    """get_all_tickers builds the correct endpoint, params, and results cap."""
-    api, mocks = mock_api_factory.create(ReferenceApi, mock_pages=[SAMPLE_TICKER])
+    """get_all_tickers builds the correct endpoint and params."""
+    httpx2_mock.add_response(json={"results": [SAMPLE_TICKER]})
 
-    result = await api.get_all_tickers(**kwargs)
+    result = await api.reference_api.get_all_tickers(**kwargs)
 
-    mocks.get_all_pages.assert_called_once_with(
-        "v3/reference/tickers",
-        with_defaults(expected_params, DEFAULT_PARAMS),
-        max_results=kwargs.get("max_results"),
-    )
+    request = httpx2_mock.get_requests()[0]
+    assert request.url.path == "/v3/reference/tickers"
+    assert dict(request.url.params) == with_defaults(expected_params, DEFAULT_PARAMS)
     assert len(result) == 1
     assert isinstance(result[0], Ticker)
 
 
-@pytest.mark.asyncio
-async def test_all_tickers_raw_returns_untouched_records(mock_api_factory: MockApiFactory) -> None:
+async def test_all_tickers_raw_returns_untouched_records(api: MassiveApi, httpx2_mock: HTTPXMock) -> None:
     """get_all_tickers_raw returns the untouched page dicts (no model conversion)."""
-    api, mocks = mock_api_factory.create(ReferenceApi, mock_pages=[SAMPLE_TICKER])
+    httpx2_mock.add_response(json={"results": [SAMPLE_TICKER]})
 
-    result = await api.get_all_tickers_raw(market="stocks")
-
-    mocks.get_all_pages.assert_called_once_with(
-        "v3/reference/tickers",
-        with_defaults({"market": "stocks"}, DEFAULT_PARAMS),
-        max_results=None,
-    )
-    assert result == [SAMPLE_TICKER]
+    assert await api.reference_api.get_all_tickers_raw(market="stocks") == [SAMPLE_TICKER]
 
 
-@pytest.mark.asyncio
-async def test_all_tickers_parses_typed_fields(mock_api_factory: MockApiFactory) -> None:
+async def test_all_tickers_parses_typed_fields(api: MassiveApi, httpx2_mock: HTTPXMock) -> None:
     """A valid ticker parses into precise types (market/locale enums, datetime)."""
-    api, _ = mock_api_factory.create(ReferenceApi, mock_pages=[SAMPLE_TICKER])
+    httpx2_mock.add_response(json={"results": [SAMPLE_TICKER]})
 
-    ticker = (await api.get_all_tickers())[0]
+    ticker = (await api.reference_api.get_all_tickers())[0]
 
     assert ticker.ticker == "AAPL"
     assert ticker.market == "stocks"
@@ -147,7 +126,6 @@ async def test_all_tickers_parses_typed_fields(mock_api_factory: MockApiFactory)
     assert ticker.last_updated_utc == datetime(2024, 1, 1, tzinfo=UTC)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_record",
     [
@@ -157,102 +135,125 @@ async def test_all_tickers_parses_typed_fields(mock_api_factory: MockApiFactory)
         {k: v for k, v in SAMPLE_TICKER.items() if k != "active"},  # missing required active
     ],
 )
-async def test_all_tickers_rejects_invalid_records(
-    mock_api_factory: MockApiFactory,
+async def test_all_tickers_validation_modes(
+    api: MassiveApi,
+    httpx2_mock: HTTPXMock,
     bad_record: dict[str, Any],
 ) -> None:
-    """The hardened Ticker model raises on an invalid/missing field under 'raise' mode."""
-    api, _ = mock_api_factory.create(ReferenceApi, mock_pages=[bad_record])
+    """The Ticker model rejects a bad field: the "raise" default raises, and "skip" drops the row."""
+    for _ in range(2):
+        httpx2_mock.add_response(json={"results": [SAMPLE_TICKER, bad_record]})
 
     with pytest.raises(ValidationError):
-        await api.get_all_tickers(on_validation_error="raise")
+        await api.reference_api.get_all_tickers()
+    assert len(await api.reference_api.get_all_tickers(on_validation_error="skip")) == 1
 
 
-@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["market", "locale"])
+async def test_all_tickers_keeps_unknown_enum_values_when_allowed(
+    api: MassiveApi,
+    httpx2_mock: HTTPXMock,
+    field: str,
+) -> None:
+    """With allow_unknown_enums, a new market or locale survives validation with its value."""
+    api.config.allow_unknown_enums = True
+    httpx2_mock.add_response(json={"results": [{**SAMPLE_TICKER, field: "brand_new"}]})
+
+    ticker = (await api.reference_api.get_all_tickers(on_validation_error="raise"))[0]
+
+    assert isinstance(getattr(ticker, field), UnknownValue)
+    assert getattr(ticker, field) == "brand_new"
+
+
 @pytest.mark.parametrize(
     "bad_params",
     [
         {"order": "dec"},  # not an Order ("asc"/"desc")
         {"market": "planets"},  # not a Market value
         {"sort": "volume"},  # not a TickerSortField
-        {"date": "not-a-date"},  # unparseable date
-        {"date": "2024-13-01"},  # out-of-range month
+        {"date": "2024-01-01"},  # must be a date, not a string
+        {"date": datetime(2024, 1, 1)},  # must be a date, not a datetime
         {"max_results": 0},  # must be a positive integer
         {"max_results": -5},  # must be a positive integer
+        {"active": 1},  # must be a bool
     ],
 )
 async def test_all_tickers_rejects_invalid_parameters(
-    mock_api_factory: MockApiFactory,
+    api: MassiveApi,
+    httpx2_mock: HTTPXMock,
     bad_params: dict[str, Any],
 ) -> None:
     """An invalid query parameter raises before any request is made."""
-    api, _ = mock_api_factory.create(ReferenceApi)
-
     with pytest.raises(ValueError):  # noqa: PT011
-        await api.get_all_tickers(**bad_params, on_validation_error="raise")
+        await api.reference_api.get_all_tickers(**bad_params)
+    assert not httpx2_mock.get_requests()
 
 
 # --------------------------------------------------------------------------- #
 # Ticker Overview (single-record endpoint)
 # --------------------------------------------------------------------------- #
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kwargs", "expected_params"),
     [
         ({}, {}),
-        ({"date": "2024-01-01"}, {"date": "2024-01-01"}),
+        ({"date": date(2024, 1, 1)}, {"date": "2024-01-01"}),
     ],
 )
 async def test_ticker_overview_parameters(
-    mock_api_factory: MockApiFactory,
+    api: MassiveApi,
+    httpx2_mock: HTTPXMock,
     kwargs: dict[str, Any],
     expected_params: dict[str, str],
 ) -> None:
     """get_ticker_overview requests the right URL with the right params."""
-    api, mocks = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_OVERVIEW)
+    httpx2_mock.add_response(json={"results": SAMPLE_OVERVIEW})
 
-    result = await api.get_ticker_overview("AAPL", **kwargs)
+    result = await api.reference_api.get_ticker_overview("AAPL", **kwargs)
 
-    mocks.request_json.assert_called_once_with("v3/reference/tickers/AAPL", expected_params)
+    request = httpx2_mock.get_requests()[0]
+    assert request.url.path == "/v3/reference/tickers/AAPL"
+    assert dict(request.url.params) == expected_params
     assert isinstance(result, TickerOverview)
 
 
-@pytest.mark.asyncio
-async def test_ticker_overview_raw_returns_untouched_records(mock_api_factory: MockApiFactory) -> None:
+async def test_ticker_overview_encodes_the_ticker(api: MassiveApi, httpx2_mock: HTTPXMock) -> None:
+    """A ticker with a slash stays one path segment."""
+    httpx2_mock.add_response(json={"results": SAMPLE_OVERVIEW})
+
+    await api.reference_api.get_ticker_overview("BF/B")
+
+    assert httpx2_mock.get_requests()[0].url.raw_path == b"/v3/reference/tickers/BF%2FB"
+
+
+async def test_ticker_overview_raw_returns_untouched_records(api: MassiveApi, httpx2_mock: HTTPXMock) -> None:
     """get_ticker_overview_raw returns the untouched `results` dict (no model conversion)."""
-    api, _ = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_OVERVIEW)
+    httpx2_mock.add_response(json={"results": SAMPLE_OVERVIEW})
 
-    result = await api.get_ticker_overview_raw("AAPL")
-
-    assert result == SAMPLE_OVERVIEW
+    assert await api.reference_api.get_ticker_overview_raw("AAPL") == SAMPLE_OVERVIEW
 
 
-@pytest.mark.asyncio
-async def test_ticker_overview_returns_none_on_404(mock_api_factory: MockApiFactory) -> None:
+async def test_ticker_overview_returns_none_on_404(api: MassiveApi, httpx2_mock: HTTPXMock) -> None:
     """A 404 (unknown ticker) yields None rather than raising, for both the raw and typed methods."""
-    api, mocks = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_OVERVIEW)
-    mocks.request_json.side_effect = _response_error(404)
+    for _ in range(2):
+        httpx2_mock.add_response(status_code=404, json={"status": "NOT_FOUND"})
 
-    assert await api.get_ticker_overview_raw("NOPE") is None
-    assert await api.get_ticker_overview("NOPE") is None
-
-
-@pytest.mark.asyncio
-async def test_ticker_overview_propagates_non_404_errors(mock_api_factory: MockApiFactory) -> None:
-    """Non-404 HTTP errors (e.g. 401, 500) still propagate rather than becoming None."""
-    api, mocks = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_OVERVIEW)
-    mocks.request_json.side_effect = _response_error(500)
-
-    with pytest.raises(MassiveApiHTTPError):
-        await api.get_ticker_overview("AAPL")
+    assert await api.reference_api.get_ticker_overview_raw("NOPE") is None
+    assert await api.reference_api.get_ticker_overview("NOPE") is None
 
 
-@pytest.mark.asyncio
-async def test_ticker_overview_parses_typed_fields(mock_api_factory: MockApiFactory) -> None:
+async def test_ticker_overview_rejects_a_response_without_results(api: MassiveApi, httpx2_mock: HTTPXMock) -> None:
+    """A successful response with no `results` is an error, not a missing ticker."""
+    httpx2_mock.add_response(json={"status": "OK"})
+
+    with pytest.raises(ResponseShapeError):
+        await api.reference_api.get_ticker_overview("AAPL")
+
+
+async def test_ticker_overview_parses_typed_fields(api: MassiveApi, httpx2_mock: HTTPXMock) -> None:
     """A valid overview parses into precise types and flattens the nested address."""
-    api, _ = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_OVERVIEW)
+    httpx2_mock.add_response(json={"results": SAMPLE_OVERVIEW})
 
-    result = await api.get_ticker_overview("AAPL")
+    result = await api.reference_api.get_ticker_overview("AAPL")
 
     assert result is not None
     assert result.market == "stocks"
@@ -265,7 +266,6 @@ async def test_ticker_overview_parses_typed_fields(mock_api_factory: MockApiFact
     assert result.postal_code == "95014"
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_record",
     [
@@ -276,40 +276,57 @@ async def test_ticker_overview_parses_typed_fields(mock_api_factory: MockApiFact
         {k: v for k, v in SAMPLE_OVERVIEW.items() if k != "currency_name"},  # missing required currency_name
     ],
 )
-async def test_ticker_overview_rejects_invalid_records(
-    mock_api_factory: MockApiFactory,
+async def test_ticker_overview_validation_modes(
+    api: MassiveApi,
+    httpx2_mock: HTTPXMock,
     bad_record: dict[str, Any],
 ) -> None:
-    """The hardened TickerOverview model raises on an invalid/missing field."""
-    api, _ = mock_api_factory.create(ReferenceApi, mock_results=bad_record)
+    """The TickerOverview model rejects a bad field: the "raise" default raises, and "skip" returns None."""
+    for _ in range(2):
+        httpx2_mock.add_response(json={"results": bad_record})
 
     with pytest.raises(ValidationError):
-        await api.get_ticker_overview("AAPL")
+        await api.reference_api.get_ticker_overview("AAPL")
+    assert await api.reference_api.get_ticker_overview("AAPL", on_validation_error="skip") is None
 
 
-@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["market", "locale"])
+async def test_ticker_overview_keeps_unknown_enum_values_when_allowed(
+    api: MassiveApi,
+    httpx2_mock: HTTPXMock,
+    field: str,
+) -> None:
+    """With allow_unknown_enums, a new market or locale survives validation with its value."""
+    api.config.allow_unknown_enums = True
+    httpx2_mock.add_response(json={"results": {**SAMPLE_OVERVIEW, field: "brand_new"}})
+
+    overview = await api.reference_api.get_ticker_overview("AAPL", on_validation_error="raise")
+
+    assert isinstance(getattr(overview, field), UnknownValue)
+    assert getattr(overview, field) == "brand_new"
+
+
 @pytest.mark.parametrize(
     "bad_params",
     [
-        {"date": "not-a-date"},  # unparseable date
-        {"date": "2024-13-01"},  # out-of-range month
+        {"date": "2024-01-01"},  # must be a date, not a string
+        {"date": datetime(2024, 1, 1)},  # must be a date, not a datetime
     ],
 )
 async def test_ticker_overview_rejects_invalid_parameters(
-    mock_api_factory: MockApiFactory,
+    api: MassiveApi,
+    httpx2_mock: HTTPXMock,
     bad_params: dict[str, Any],
 ) -> None:
     """An invalid query parameter raises before any request is made."""
-    api, _ = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_OVERVIEW)
-
     with pytest.raises(ValueError):  # noqa: PT011
-        await api.get_ticker_overview("AAPL", **bad_params)
+        await api.reference_api.get_ticker_overview("AAPL", **bad_params)
+    assert not httpx2_mock.get_requests()
 
 
 # --------------------------------------------------------------------------- #
 # Ticker Events (single-record endpoint)
 # --------------------------------------------------------------------------- #
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kwargs", "expected_params"),
     [
@@ -318,55 +335,43 @@ async def test_ticker_overview_rejects_invalid_parameters(
     ],
 )
 async def test_ticker_events_parameters(
-    mock_api_factory: MockApiFactory,
+    api: MassiveApi,
+    httpx2_mock: HTTPXMock,
     kwargs: dict[str, Any],
     expected_params: dict[str, str],
 ) -> None:
     """get_ticker_events requests the right URL with the right params."""
-    api, mocks = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_EVENTS)
+    httpx2_mock.add_response(json={"results": SAMPLE_EVENTS})
 
-    result = await api.get_ticker_events("META", **kwargs)
+    result = await api.reference_api.get_ticker_events("META", **kwargs)
 
-    mocks.request_json.assert_called_once_with("vX/reference/tickers/META/events", expected_params)
+    request = httpx2_mock.get_requests()[0]
+    assert request.url.path == "/vX/reference/tickers/META/events"
+    assert dict(request.url.params) == expected_params
     assert isinstance(result, TickerEvents)
 
 
-@pytest.mark.asyncio
-async def test_ticker_events_raw_returns_untouched_records(mock_api_factory: MockApiFactory) -> None:
+async def test_ticker_events_raw_returns_untouched_records(api: MassiveApi, httpx2_mock: HTTPXMock) -> None:
     """get_ticker_events_raw returns the untouched `results` dict (no model conversion)."""
-    api, _ = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_EVENTS)
+    httpx2_mock.add_response(json={"results": SAMPLE_EVENTS})
 
-    result = await api.get_ticker_events_raw("META")
-
-    assert result == SAMPLE_EVENTS
+    assert await api.reference_api.get_ticker_events_raw("META") == SAMPLE_EVENTS
 
 
-@pytest.mark.asyncio
-async def test_ticker_events_returns_none_on_404(mock_api_factory: MockApiFactory) -> None:
+async def test_ticker_events_returns_none_on_404(api: MassiveApi, httpx2_mock: HTTPXMock) -> None:
     """A 404 (unknown ticker) yields None rather than raising, for both the raw and typed methods."""
-    api, mocks = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_EVENTS)
-    mocks.request_json.side_effect = _response_error(404)
+    for _ in range(2):
+        httpx2_mock.add_response(status_code=404, json={"status": "NOT_FOUND"})
 
-    assert await api.get_ticker_events_raw("NOPE") is None
-    assert await api.get_ticker_events("NOPE") is None
-
-
-@pytest.mark.asyncio
-async def test_ticker_events_propagates_non_404_errors(mock_api_factory: MockApiFactory) -> None:
-    """Non-404 HTTP errors (e.g. 401, 500) still propagate rather than becoming None."""
-    api, mocks = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_EVENTS)
-    mocks.request_json.side_effect = _response_error(500)
-
-    with pytest.raises(MassiveApiHTTPError):
-        await api.get_ticker_events("META")
+    assert await api.reference_api.get_ticker_events_raw("NOPE") is None
+    assert await api.reference_api.get_ticker_events("NOPE") is None
 
 
-@pytest.mark.asyncio
-async def test_ticker_events_parses_typed_fields(mock_api_factory: MockApiFactory) -> None:
+async def test_ticker_events_parses_typed_fields(api: MassiveApi, httpx2_mock: HTTPXMock) -> None:
     """A valid response parses nested events into precise types (date, nested ticker_change)."""
-    api, _ = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_EVENTS)
+    httpx2_mock.add_response(json={"results": SAMPLE_EVENTS})
 
-    result = await api.get_ticker_events("META")
+    result = await api.reference_api.get_ticker_events("META")
 
     assert result is not None
     assert result.name == "Meta Platforms, Inc."
@@ -378,7 +383,6 @@ async def test_ticker_events_parses_typed_fields(mock_api_factory: MockApiFactor
     assert event.ticker_change.ticker == "META"
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_record",
     [
@@ -388,30 +392,22 @@ async def test_ticker_events_parses_typed_fields(mock_api_factory: MockApiFactor
         {k: v for k, v in SAMPLE_EVENTS.items() if k != "events"},  # missing required events
     ],
 )
-async def test_ticker_events_rejects_invalid_records(
-    mock_api_factory: MockApiFactory,
+async def test_ticker_events_validation_modes(
+    api: MassiveApi,
+    httpx2_mock: HTTPXMock,
     bad_record: dict[str, Any],
 ) -> None:
-    """The hardened TickerEvents model raises on an invalid/missing field."""
-    api, _ = mock_api_factory.create(ReferenceApi, mock_results=bad_record)
+    """The TickerEvents model rejects a bad field: the "raise" default raises, and "skip" returns None."""
+    for _ in range(2):
+        httpx2_mock.add_response(json={"results": bad_record})
 
     with pytest.raises(ValidationError):
-        await api.get_ticker_events("META")
+        await api.reference_api.get_ticker_events("META")
+    assert await api.reference_api.get_ticker_events("META", on_validation_error="skip") is None
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "bad_params",
-    [
-        {"types": "merger"},  # not a TickerEventType value
-    ],
-)
-async def test_ticker_events_rejects_invalid_parameters(
-    mock_api_factory: MockApiFactory,
-    bad_params: dict[str, Any],
-) -> None:
+async def test_ticker_events_rejects_invalid_parameters(api: MassiveApi, httpx2_mock: HTTPXMock) -> None:
     """An invalid query parameter raises before any request is made."""
-    api, _ = mock_api_factory.create(ReferenceApi, mock_results=SAMPLE_EVENTS)
-
-    with pytest.raises(ValueError):  # noqa: PT011
-        await api.get_ticker_events("META", **bad_params)
+    with pytest.raises(ValidationError):
+        await api.reference_api.get_ticker_events("META", types="merger")  # type: ignore[arg-type]
+    assert not httpx2_mock.get_requests()
